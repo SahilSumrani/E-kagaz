@@ -1,0 +1,4 @@
+const CACHE='ekagaz-shell-v4';
+self.addEventListener('install',event=>event.waitUntil(caches.open(CACHE).then(c=>c.addAll(['/','/manifest.webmanifest','/static/ekagaz-mark.svg','/static/ekagaz-192.png','/static/ekagaz-512.png']))));
+self.addEventListener('activate',event=>event.waitUntil(caches.keys().then(keys=>Promise.all(keys.filter(k=>k.startsWith('ekagaz-shell-')&&k!==CACHE).map(k=>caches.delete(k))))));
+self.addEventListener('fetch',event=>{const request=event.request,url=new URL(request.url);if(request.method!=='GET'||url.origin!==location.origin||url.pathname.startsWith('/api/'))return;event.respondWith(fetch(request).then(response=>{if(response.ok&&url.pathname.startsWith('/static/'))caches.open(CACHE).then(cache=>cache.put(request,response.clone()));return response;}).catch(async()=>await caches.match(request)||Response.error()));});

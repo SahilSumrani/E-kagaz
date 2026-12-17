@@ -1,0 +1,11 @@
+__pycache__/
+.venv/
+frontend/node_modules/
+.env*
+!.env.example
+*.py[cod]
+.pytest_cache/
+.gemini/
+.impeccable/
+static/assets/
+tmp/

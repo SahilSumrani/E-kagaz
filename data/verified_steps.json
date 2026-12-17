@@ -1,0 +1,11 @@
+[
+  {
+    "category": "electricity_bill",
+    "title": "",
+    "steps": [],
+    "helpline": {"name": "", "number": "", "source_url": ""},
+    "documents_needed": [],
+    "last_verified": "",
+    "verified": false
+  }
+]

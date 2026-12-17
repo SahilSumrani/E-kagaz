@@ -1,0 +1,1 @@
+"""E-Kagaz application package."""
