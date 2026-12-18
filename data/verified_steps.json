@@ -1,6 +1,7 @@
 [
   {
     "category": "electricity_bill",
+    "keywords": ["energy", "power", "electricity", "surcharge", "discom", "bijli", "बिजली"],
     "title": "National Consumer Helpline (Utility & Electricity Billing)",
     "steps": [
       "Keep your consumer number, bill copy, and meter reading photo ready before raising a dispute.",

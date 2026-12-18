@@ -1,16 +1,23 @@
 """Evidence quote verification against extracted document text."""
 from __future__ import annotations
 
+import logging
 import os
-import re
+import shutil
 import unicodedata
 from io import BytesIO
+from pathlib import Path
 from typing import Iterable
 
+from PIL import Image, ImageOps
 from rapidfuzz import fuzz
+
+logger = logging.getLogger("ekagaz.evidence")
 
 MIN_PDF_EXTRACTED_CHARS = 120
 MIN_PDF_PAGE_CHARS = 20
+MIN_OCR_CHARS = 40
+MAX_OCR_IMAGES_PER_PDF_PAGE = 4
 
 
 def normalize_quote(value: str) -> str:
@@ -40,6 +47,66 @@ def match_quote(quote: str | None, pages: Iterable[str], *, complete: bool, thre
     return (False, None) if complete else (None, None)
 
 
+def _tesseract_cmd() -> str | None:
+    configured = os.getenv("TESSERACT_CMD", "").strip()
+    if configured:
+        resolved = shutil.which(configured)
+        if resolved:
+            return resolved
+        return configured if Path(configured).exists() else None
+    return shutil.which("tesseract")
+
+
+def _ocr_image(image: Image.Image) -> str:
+    cmd = _tesseract_cmd()
+    if not cmd:
+        return ""
+    try:
+        import pytesseract
+    except ImportError:
+        return ""
+
+    pytesseract.pytesseract.tesseract_cmd = cmd
+    prepared = ImageOps.exif_transpose(image)
+    if prepared.mode not in {"RGB", "L"}:
+        prepared = prepared.convert("RGB")
+    lang = os.getenv("OCR_LANGUAGES", "hin+eng").strip() or "hin+eng"
+    try:
+        timeout = max(1, int(os.getenv("OCR_TIMEOUT_SECONDS", "15")))
+    except ValueError:
+        timeout = 15
+
+    try:
+        return pytesseract.image_to_string(prepared, lang=lang, timeout=timeout) or ""
+    except pytesseract.TesseractError:
+        if lang != "eng":
+            try:
+                return pytesseract.image_to_string(prepared, lang="eng", timeout=timeout) or ""
+            except Exception:
+                return ""
+        return ""
+    except Exception:
+        logger.debug("OCR fallback failed; continuing as unverified")
+        return ""
+
+
+def _ocr_pdf_page(page: object) -> str:
+    images = getattr(page, "images", ()) or ()
+    chunks: list[str] = []
+    for image_file in list(images)[:MAX_OCR_IMAGES_PER_PDF_PAGE]:
+        raw = getattr(image_file, "data", None)
+        if not raw:
+            continue
+        try:
+            with Image.open(BytesIO(raw)) as img:
+                text = _ocr_image(img).strip()
+                if text:
+                    chunks.append(text)
+        except Exception:
+            continue
+    return "\n".join(chunks)
+
+
 def extract_document_pages(data: bytes, mime_type: str) -> tuple[list[str], bool]:
     """Return extracted page text and whether the complete source was searchable."""
     if mime_type == "application/pdf":
@@ -47,12 +114,18 @@ def extract_document_pages(data: bytes, mime_type: str) -> tuple[list[str], bool
             from pypdf import PdfReader
 
             reader = PdfReader(BytesIO(data), strict=True)
+            ocr_available = bool(_tesseract_cmd())
             pages = []
             for page in reader.pages:
                 try:
-                    pages.append(page.extract_text() or "")
+                    page_text = page.extract_text() or ""
                 except Exception:
-                    pages.append("")
+                    page_text = ""
+                if ocr_available and sum(char.isalnum() for char in page_text) < MIN_PDF_PAGE_CHARS:
+                    ocr_text = _ocr_pdf_page(page)
+                    if ocr_text:
+                        page_text = f"{page_text}\n{ocr_text}".strip() if page_text.strip() else ocr_text
+                pages.append(page_text)
             # Scans and PDFs with broken font maps often produce no or very little
             # usable text. Treat those as incomplete rather than as quote failures.
             readable_counts = [sum(char.isalnum() for char in page) for page in pages]
@@ -65,8 +138,15 @@ def extract_document_pages(data: bytes, mime_type: str) -> tuple[list[str], bool
         except Exception:
             return [""], False
 
-    # Photos are not OCRed in this lightweight, free-only build.
-    return [""], False
+    if mime_type.startswith("image/") and _tesseract_cmd():
+        try:
+            with Image.open(BytesIO(data)) as img:
+                text = _ocr_image(img)
+            complete = sum(char.isalnum() for char in text) >= MIN_OCR_CHARS
+            return [text], complete
+        except Exception:
+            return [""], False
+
     return [""], False
 
 

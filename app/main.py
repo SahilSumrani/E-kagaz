@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import io
 import ipaddress
+import json
 import logging
 import os
 import secrets
@@ -11,10 +12,11 @@ import time
 import uuid
 import warnings
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import Any, Literal
+from urllib.parse import urlparse
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, File, Form, HTTPException, Request, Response, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, Response, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -23,7 +25,8 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 from pydantic import BaseModel, Field, field_validator
 from pypdf import PdfReader
 
-from app.ai import Analysis, BudgetLimitError, analyze_document, answer_question, draft_reply, translate_analysis
+from app.ai import Analysis, BudgetLimitError, _clean_draft_letter, analyze_document, answer_question, draft_reply, parse_letter_to_structured, translate_analysis
+from app.live import LIVE_MODEL, build_auto_brief_prompt, build_live_config, live_available, live_client
 from app.pii import scrub_pii
 from app.state import store
 from app.services.evidence import verify_analysis
@@ -135,11 +138,11 @@ async def security_headers(request: Request, call_next):
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
-    response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
-    response.headers["Content-Security-Policy"] = "default-src 'self'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; font-src 'self'; script-src 'self'; connect-src 'self'"
+    response.headers["Permissions-Policy"] = "camera=(self), microphone=(self), geolocation=()"
+    response.headers["Content-Security-Policy"] = "default-src 'self'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; font-src 'self'; script-src 'self'; connect-src 'self' ws: wss:"
     if production():
         response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
-    if request.url.path.startswith("/api/") or request.url.path in {"/healthz", "/readyz"}:
+    if request.url.path.startswith("/api/") or request.url.path in {"/", "/sw.js", "/manifest.webmanifest", "/healthz", "/readyz"}:
         response.headers["Cache-Control"] = "no-store, max-age=0"
         response.headers["Pragma"] = "no-cache"
     return response
@@ -559,6 +562,24 @@ def sample_case(body: SampleRequest, request: Request):
     }
 
 
+class RestoreRequest(BaseModel):
+    analysis: Analysis
+
+
+@app.post("/api/restore")
+def restore_case(body: RestoreRequest, request: Request):
+    session_id, session = get_session(request)
+    require_csrf(request, session)
+    rate_limit(f"{session_id}:restore", limit=20)
+    result = plan_analysis(body.analysis)
+    from app.services.verified_steps import find_verified_route
+    result.official_route = find_verified_route(result.doc_category, f"{result.document_type} {result.sender} {result.sender_address or ''}")
+    case_id = secrets.token_urlsafe(24)
+    safe_result = public_analysis(result)
+    store.save_case(case_id, session_id, safe_result, SESSION_TTL_SECONDS)
+    return {"case_id": case_id, "analysis": safe_result, "expires_in": SESSION_TTL_SECONDS}
+
+
 class CaseRequest(BaseModel):
     case_id: str = Field(min_length=20, max_length=100)
     language: str = "Hindi"
@@ -571,6 +592,11 @@ class CaseRequest(BaseModel):
 
 class ChatRequest(CaseRequest):
     question: str = Field(min_length=1, max_length=MAX_QUESTION_CHARS)
+
+
+class DraftRequest(CaseRequest):
+    format: Literal["formal", "govt_indian"] = "formal"
+    instructions: str = Field(default="", max_length=300)
 
 
 def validate_document_question(question: str, case: Analysis) -> bool:
@@ -593,13 +619,14 @@ def get_case(case_id: str, session_id: str) -> Analysis:
 
 
 @app.post("/api/draft")
-async def draft(body: CaseRequest, request: Request):
+async def draft(body: DraftRequest, request: Request):
     session_id, session = get_session(request)
     require_csrf(request, session)
     rate_limit(f"{session_id}:draft", limit=10)
+    case = get_case(body.case_id, session_id)
     try:
         async with AI_GATE:
-            content = await run_in_threadpool(draft_reply, get_case(body.case_id, session_id), body.language)
+            content = await run_in_threadpool(draft_reply, case, body.language, body.format, body.instructions)
     except BudgetLimitError as exc:
         raise HTTPException(429, "The configured monthly AI usage limit has been reached.", headers={"X-Error-Code": "budget_limit_reached"}) from exc
     except HTTPException:
@@ -607,7 +634,10 @@ async def draft(body: CaseRequest, request: Request):
     except Exception as exc:
         logger.warning("Draft provider request failed")
         raise HTTPException(502, "A draft could not be prepared right now. Please try again.") from exc
-    return {"draft": scrub_pii(content)}
+    clean_letter = _clean_draft_letter(content, case, body.language, body.format)
+    safe_draft = scrub_pii(clean_letter)
+    structured_letter = parse_letter_to_structured(safe_draft, case, body.language, body.format)
+    return {"draft": safe_draft, "format": body.format, "letter": structured_letter.model_dump()}
 
 
 @app.post("/api/translate")
@@ -662,3 +692,171 @@ def privacy():
         "case_data": "Extracted case data is temporarily stored for up to 30 minutes, then expires.",
         "retention": "No account history, document archive, or portal submission is enabled.",
     }
+
+
+@app.get("/api/live/status")
+def live_status():
+    return {"available": live_available()}
+
+
+@app.websocket("/ws/live/{case_id}")
+async def live_voice(websocket: WebSocket, case_id: str):
+    origin = websocket.headers.get("origin")
+    host = websocket.headers.get("host")
+    if origin and host and urlparse(origin).netloc != host:
+        await websocket.close(code=1008)
+        return
+    session_id = websocket.cookies.get(SESSION_COOKIE, "")
+    session = store.get_session(session_id) if session_id else None
+    csrf = websocket.query_params.get("csrf", "")
+    if not session or not secrets.compare_digest(csrf, session["csrf"]):
+        await websocket.close(code=1008)
+        return
+    item = store.get_case(case_id, session_id)
+    if not item or not live_available() or not store.allow_rate(f"{session_id}:live", 6, 60):
+        await websocket.close(code=1008)
+        return
+    try:
+        language = normalize_language(websocket.query_params.get("language", "Hindi"))
+    except ValueError:
+        language = "Hindi"
+    case = Analysis.model_validate(item["analysis"])
+    await websocket.accept()
+
+    from google.genai import types as genai_types
+
+    try:
+        client = live_client()
+        async with client.aio.live.connect(model=LIVE_MODEL, config=build_live_config(case, language)) as live_session:
+            await websocket.send_json({"type": "ready"})
+            await live_session.send_client_content(
+                turns=genai_types.Content(role="user", parts=[genai_types.Part(text=build_auto_brief_prompt(language))]),
+                turn_complete=True,
+            )
+
+            async def forward_from_client():
+                while True:
+                    packet = await websocket.receive()
+                    if packet.get("type") == "websocket.disconnect":
+                        break
+                    raw_bytes = packet.get("bytes")
+                    if raw_bytes:
+                        await live_session.send_realtime_input(
+                            audio=genai_types.Blob(data=raw_bytes, mime_type="audio/pcm;rate=16000")
+                        )
+                        continue
+                    text_payload = packet.get("text")
+                    if text_payload:
+                        try:
+                            msg = json.loads(text_payload)
+                        except json.JSONDecodeError:
+                            continue
+                        kind = msg.get("type")
+                        if kind == "end":
+                            break
+                        if kind == "brief":
+                            await live_session.send_client_content(
+                                turns=genai_types.Content(role="user", parts=[genai_types.Part(text=build_auto_brief_prompt(language))]),
+                                turn_complete=True,
+                            )
+                        elif kind == "text":
+                            q = str(msg.get("text") or "").strip()[:MAX_QUESTION_CHARS]
+                            if not q:
+                                continue
+                            if not validate_document_question(q, case):
+                                await websocket.send_json({"type": "error", "code": "off_topic", "message": "Please ask about this document."})
+                                continue
+                            await live_session.send_client_content(
+                                turns=genai_types.Content(role="user", parts=[genai_types.Part(text=q)]),
+                                turn_complete=True,
+                            )
+
+            async def forward_from_gemini():
+                while True:
+                    async for response in live_session.receive():
+                        if response.data:
+                            await websocket.send_bytes(response.data)
+                        tc = getattr(response, "tool_call", None)
+                        if tc and getattr(tc, "function_calls", None):
+                            fn_responses = []
+                            for fc in tc.function_calls:
+                                if getattr(fc, "name", "") == "create_reply_draft":
+                                    args = getattr(fc, "args", None) or {}
+                                    req_lang = args.get("language") or language
+                                    try:
+                                        target_lang = normalize_language(str(req_lang))
+                                    except Exception:
+                                        target_lang = language
+                                    req_fmt = str(args.get("format") or "formal").strip().lower()
+                                    target_fmt = "govt_indian" if req_fmt == "govt_indian" else "formal"
+                                    voice_instr = str(args.get("instructions") or "").strip()[:300]
+                                    await websocket.send_json({"type": "draft_generating"})
+                                    try:
+                                        async with AI_GATE:
+                                            raw_draft = await run_in_threadpool(
+                                                draft_reply, case, target_lang, target_fmt, voice_instr
+                                            )
+                                        clean_draft = _clean_draft_letter(raw_draft, case, target_lang, target_fmt)
+                                        safe_draft = scrub_pii(clean_draft)
+                                        structured_letter = parse_letter_to_structured(safe_draft, case, target_lang, target_fmt)
+                                        await websocket.send_json({
+                                            "type": "draft_ready",
+                                            "draft": safe_draft,
+                                            "format": target_fmt,
+                                            "language": target_lang,
+                                            "letter": structured_letter.model_dump(),
+                                        })
+                                        fn_responses.append(
+                                            genai_types.FunctionResponse(
+                                                id=getattr(fc, "id", None),
+                                                name="create_reply_draft",
+                                                response={"status": "draft_displayed_on_screen", "format": target_fmt, "language": target_lang},
+                                            )
+                                        )
+                                    except Exception:
+                                        fn_responses.append(
+                                            genai_types.FunctionResponse(
+                                                id=getattr(fc, "id", None),
+                                                name="create_reply_draft",
+                                                response={"status": "failed"},
+                                            )
+                                        )
+                            if fn_responses:
+                                await live_session.send_tool_response(function_responses=fn_responses)
+                        sc = getattr(response, "server_content", None)
+                        if not sc:
+                            continue
+                        if getattr(sc, "interrupted", False):
+                            await websocket.send_json({"type": "interrupted"})
+                        in_t = getattr(sc, "input_transcription", None)
+                        if in_t and getattr(in_t, "text", None):
+                            await websocket.send_json({"type": "input_transcription", "text": scrub_pii(in_t.text)})
+                        out_t = getattr(sc, "output_transcription", None)
+                        if out_t and getattr(out_t, "text", None):
+                            await websocket.send_json({"type": "output_transcription", "text": scrub_pii(out_t.text)})
+                        if getattr(sc, "turn_complete", False):
+                            await websocket.send_json({"type": "turn_complete"})
+
+            client_task = asyncio.create_task(forward_from_client())
+            gemini_task = asyncio.create_task(forward_from_gemini())
+            done, pending = await asyncio.wait({client_task, gemini_task}, return_when=asyncio.FIRST_COMPLETED)
+            for task in pending:
+                task.cancel()
+            for task in done:
+                exc = task.exception()
+                if exc and not isinstance(exc, (WebSocketDisconnect, asyncio.CancelledError)):
+                    raise exc
+    except (WebSocketDisconnect, RuntimeError):
+        pass
+    except Exception as exc:
+        if "ConnectionClosed" not in type(exc).__name__:
+            logger.warning("Live voice session failed error=%s", type(exc).__name__)
+            try:
+                await websocket.send_json({"type": "error", "code": "live_unavailable", "message": "Live voice is temporarily unavailable."})
+            except Exception:
+                pass
+    finally:
+        try:
+            await websocket.close()
+        except Exception:
+            pass

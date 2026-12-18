@@ -343,6 +343,7 @@ def test_verified_steps_routes_cover_categories_and_keywords():
     assert find_verified_route("land_record")["helpline"]["source_url"] == "https://dilrmp.gov.in/"
     assert find_verified_route("govt_notice", "Traffic e-challan MH-12")["helpline"]["source_url"] == "https://echallan.parivahan.gov.in/"
     assert find_verified_route("govt_notice", "Municipal property tax notice")["helpline"]["source_url"] == "https://www.india.gov.in/"
+    assert find_verified_route("govt_notice", "State Power Department energy surcharge notice")["helpline"]["source_url"] == "https://consumerhelpline.gov.in/"
     assert find_verified_route("govt_notice", "General department notice")["helpline"]["source_url"] == "https://pgportal.gov.in/"
 
 
@@ -380,3 +381,297 @@ def test_budget_and_chat_limit_return_distinct_error_codes(monkeypatch):
         over = client.post("/api/chat", json={"case_id": case_id, "language": "English", "question": "One more?"}, headers=headers)
         assert over.status_code == 429
         assert over.json()["error"]["code"] == "chat_limit_reached"
+
+
+def test_ocr_fallback_verifies_photo_and_scanned_pdf_when_tesseract_available(monkeypatch):
+    import pytesseract
+    from types import SimpleNamespace
+    from app.services import evidence
+
+    seen_langs = []
+
+    def fake_image_to_string(_img, lang="hin+eng", **_kwargs):
+        seen_langs.append(lang)
+        return (
+            "बिजली बिल भुगतान सूचना। State Electricity Distribution Notice. "
+            "Consumer Account No: EB-2026-90421. Total Amount Due Rs. 1,840. "
+            "Please pay by 30 June 2026 to avoid surcharge or disconnection."
+        )
+
+    monkeypatch.setattr(evidence, "_tesseract_cmd", lambda: "/usr/bin/tesseract")
+    monkeypatch.setattr(pytesseract, "image_to_string", fake_image_to_string)
+
+    analysis = Analysis(
+        document_type="Electricity Bill",
+        explanation="Pay ₹1,840 by 30 June 2026.",
+        urgency="URGENT",
+        deadline="30 June 2026",
+        deadline_evidence="Please pay by 30 June 2026 to avoid surcharge.",
+        evidence=["Total Amount Due Rs. 1,840."],
+    )
+    photo_result = verify_analysis(analysis, tiny_png(), "image/png")
+    assert seen_langs == ["hin+eng"]
+    assert photo_result.evidence_status == "verified"
+    assert photo_result.deadline_evidence_verified is True
+    assert photo_result.evidence_verified == [True]
+
+    # Scanned/textless PDF page with an embedded raster image also uses OCR fallback
+    fake_page = SimpleNamespace(extract_text=lambda: "", images=[SimpleNamespace(data=tiny_png())])
+    fake_reader = SimpleNamespace(pages=[fake_page])
+    monkeypatch.setattr("pypdf.PdfReader", lambda *_args, **_kwargs: fake_reader)
+    pages, complete = extract_document_pages(b"%PDF-1.4-mock", "application/pdf")
+    assert complete is True and "Total Amount Due Rs. 1,840" in pages[0]
+
+
+def test_ocr_fallback_degrades_gracefully_when_tesseract_missing_or_errors(monkeypatch):
+    import pytesseract
+    from app.services import evidence
+
+    monkeypatch.setattr(evidence, "_tesseract_cmd", lambda: None)
+    analysis = Analysis(document_type="Notice", explanation="Sample", urgency="URGENT", evidence=["Important line"])
+    missing_res = verify_analysis(analysis, tiny_png(), "image/png")
+    assert missing_res.evidence_status == "unverified"
+    assert missing_res.evidence_verified == [None]
+
+    monkeypatch.setattr(evidence, "_tesseract_cmd", lambda: "/usr/bin/tesseract")
+    monkeypatch.setattr(pytesseract, "image_to_string", lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("boom")))
+    err_res = verify_analysis(analysis, tiny_png(), "image/png")
+    assert err_res.evidence_status == "unverified"
+    assert err_res.evidence_verified == [None]
+
+
+def test_live_voice_status_config_and_websocket_auth(monkeypatch):
+    from app.live import build_live_config, build_live_system_instruction, language_bcp47, live_available
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    assert live_available() is True
+    assert language_bcp47("Hindi") == "hi-IN"
+    assert language_bcp47("Tamil") == "ta-IN"
+
+    case = Analysis(
+        document_type="Notice",
+        sender="Office",
+        simple_summary="Aadhaar 2345 6789 0124 bill due.",
+        explanation="Pay Rs. 500.",
+        urgency="URGENT",
+    )
+    si = build_live_system_instruction(case, "Hindi")
+    assert "2345 6789 0124" not in si
+    assert "2345******0124" in si
+    cfg = build_live_config(case, "Hindi")
+    assert cfg.speech_config.language_code == "hi-IN"
+
+    with TestClient(main.app) as client:
+        status_resp = client.get("/api/live/status")
+        assert status_resp.status_code == 200
+        assert status_resp.json() == {"available": True}
+
+        csrf, headers = session(client)
+        sample = client.post("/api/sample", json={"sample_id": "electricity_bill", "language": "Hindi"}, headers=headers)
+        case_id = sample.json()["case_id"]
+
+        # Invalid CSRF must be rejected at WebSocket handshake
+        try:
+            with client.websocket_connect(f"/ws/live/{case_id}?csrf=bad-token&language=Hindi"):
+                raise AssertionError("Expected WebSocket close on invalid CSRF")
+        except Exception:
+            pass
+
+        # Mocked Gemini Live session streams audio + scrubbed output transcription
+        import asyncio as _asyncio
+
+        class FakeLiveSession:
+            def __init__(self):
+                self._sent = False
+
+            async def send_client_content(self, **_kwargs):
+                return None
+
+            async def send_realtime_input(self, **_kwargs):
+                return None
+
+            async def receive(self):
+                if self._sent:
+                    await _asyncio.sleep(10)
+                    return
+                self._sent = True
+                yield SimpleNamespace(
+                    data=b"\x01\x00\x02\x00",
+                    server_content=SimpleNamespace(
+                        interrupted=False,
+                        input_transcription=None,
+                        output_transcription=SimpleNamespace(text="बिल ₹1,840 है। आधार 2345 6789 0124"),
+                        turn_complete=True,
+                    ),
+                )
+
+        class FakeConnectCtx:
+            async def __aenter__(self):
+                return FakeLiveSession()
+
+            async def __aexit__(self, *_args):
+                return False
+
+        class FakeClient:
+            def __init__(self):
+                self.aio = SimpleNamespace(live=SimpleNamespace(connect=lambda **_kw: FakeConnectCtx()))
+
+        from types import SimpleNamespace
+
+        monkeypatch.setattr(main, "live_client", lambda: FakeClient())
+        with client.websocket_connect(f"/ws/live/{case_id}?csrf={csrf}&language=Hindi") as ws:
+            ready = ws.receive_json()
+            assert ready["type"] == "ready"
+            audio = ws.receive_bytes()
+            assert audio == b"\x01\x00\x02\x00"
+            transcript = ws.receive_json()
+            assert transcript["type"] == "output_transcription"
+            assert "2345 6789 0124" not in transcript["text"]
+            done = ws.receive_json()
+            assert done["type"] == "turn_complete"
+            ws.send_json({"type": "end"})
+
+
+def test_restore_case_rebinds_masked_analysis_to_new_session():
+    with TestClient(main.app) as client:
+        _, headers = session(client)
+        payload = {
+            "analysis": {
+                "document_type": "Electricity Bill",
+                "sender": "State Board",
+                "explanation": "Aadhaar 2345 6789 0124 bill due.",
+                "urgency": "URGENT",
+                "doc_category": "electricity_bill",
+            }
+        }
+        res = client.post("/api/restore", json=payload, headers=headers)
+        assert res.status_code == 200
+        data = res.json()
+        assert data["case_id"]
+        assert "2345 6789 0124" not in data["analysis"]["explanation"]
+        assert data["analysis"]["official_route"]["helpline"]["source_url"] == "https://consumerhelpline.gov.in/"
+
+
+def test_draft_reply_strips_json_and_outputs_formal_letter(monkeypatch):
+    from app.ai import _clean_draft_letter
+
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+
+    sample = Analysis(
+        document_type="Electricity Bill Due Notice (Sample)",
+        sender="State Electricity Distribution Co. (Sample)",
+        amount="₹1,840",
+        deadline="20 December 2026",
+        reference_number="SAMPLE-EB-90421",
+        explanation="Electricity bill due.",
+        urgency="URGENT",
+    )
+    cleaned = _clean_draft_letter('```json\n{"document_summary": "raw json"}\n```', sample, "English")
+    assert "```" not in cleaned and not cleaned.lstrip().startswith("{")
+    assert "Dear Sir/Madam," in cleaned and "State Electricity Distribution Co." in cleaned
+
+    embedded = _clean_draft_letter('Here is the JSON:\n```json\n{"document_summary": "raw json", "amount": "1840"}\n```', sample, "English", "govt_indian")
+    assert "```" not in embedded and '"document_summary"' not in embedded
+    assert "Yours faithfully," in embedded
+
+    with TestClient(main.app) as client:
+        _, headers = session(client)
+        for lang, salutation, closing in (
+            ("English", "Dear Sir/Madam,", "Sincerely,"),
+            ("Hindi", "महोदय / महोदया,", "भवदीय,"),
+        ):
+            sample_res = client.post("/api/sample", json={"sample_id": "electricity_bill", "language": lang}, headers=headers)
+            assert sample_res.status_code == 200
+            case_id = sample_res.json()["case_id"]
+            draft_res = client.post("/api/draft", json={"case_id": case_id, "language": lang}, headers=headers)
+            assert draft_res.status_code == 200
+            letter = draft_res.json()["draft"]
+            assert "```" not in letter
+            assert not letter.lstrip().startswith("{")
+            assert '"document_summary"' not in letter
+            assert salutation in letter and closing in letter
+            assert "SAMPLE-EB-90421" in letter
+
+            govt_res = client.post("/api/draft", json={"case_id": case_id, "language": lang, "format": "govt_indian"}, headers=headers)
+            assert govt_res.status_code == 200
+            govt_payload = govt_res.json()
+            govt_letter = govt_payload["draft"]
+            assert govt_payload["format"] == "govt_indian"
+            assert "[PLACEHOLDERS]" not in govt_letter
+            assert "SAMPLE-EB-90421" in govt_letter
+            assert ("Yours faithfully," if lang == "English" else "भवदीय,") in govt_letter
+            assert govt_payload["letter"]["paragraphs"]
+            assert govt_payload["letter"]["recipient_lines"]
+            assert govt_payload["letter"]["subject"]
+
+
+def test_clean_chat_answer_and_live_voice_realtime_draft(monkeypatch):
+    from app.ai import _clean_chat_answer
+    from types import SimpleNamespace
+    import asyncio as _asyncio
+
+    cleaned_chat = _clean_chat_answer("* **Meet the Assistant Engineer** (Source: *\"on or before 20th June\"*)")
+    assert "*" not in cleaned_chat
+    assert "Meet the Assistant Engineer" in cleaned_chat
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setattr(main, "draft_reply", lambda case, lang, fmt="formal", instr="": f"To,\n{case.sender}\nSubject: {instr or case.document_type}\n\nSir/Madam,\n\nDraft in {lang} ({fmt}).\n\nYours faithfully,\n[Your Name]")
+
+    tool_responses = []
+
+    class FakeLiveDraftSession:
+        def __init__(self):
+            self._step = 0
+
+        async def send_client_content(self, **_kwargs):
+            return None
+
+        async def send_tool_response(self, **kwargs):
+            tool_responses.append(kwargs)
+
+        async def receive(self):
+            if self._step > 0:
+                await _asyncio.sleep(10)
+                return
+            self._step += 1
+            yield SimpleNamespace(
+                data=None,
+                tool_call=SimpleNamespace(
+                    function_calls=[
+                        SimpleNamespace(
+                            id="fc-1",
+                            name="create_reply_draft",
+                            args={"language": "English", "format": "govt_indian", "instructions": "Request lockdown extension"},
+                        )
+                    ]
+                ),
+                server_content=None,
+            )
+
+    class FakeConnectCtx:
+        async def __aenter__(self):
+            return FakeLiveDraftSession()
+
+        async def __aexit__(self, *_args):
+            return False
+
+    class FakeClient:
+        def __init__(self):
+            self.aio = SimpleNamespace(live=SimpleNamespace(connect=lambda **_kw: FakeConnectCtx()))
+
+    monkeypatch.setattr(main, "live_client", lambda: FakeClient())
+    with TestClient(main.app) as client:
+        csrf, headers = session(client)
+        sample = client.post("/api/sample", json={"sample_id": "electricity_bill", "language": "English"}, headers=headers)
+        case_id = sample.json()["case_id"]
+        with client.websocket_connect(f"/ws/live/{case_id}?csrf={csrf}&language=English") as ws:
+            assert ws.receive_json()["type"] == "ready"
+            assert ws.receive_json()["type"] == "draft_generating"
+            draft_msg = ws.receive_json()
+            assert draft_msg["type"] == "draft_ready"
+            assert draft_msg["format"] == "govt_indian"
+            assert "Request lockdown extension" in draft_msg["draft"]
+            assert "Yours faithfully," in draft_msg["draft"]
+            ws.send_json({"type": "end"})
+    assert len(tool_responses) == 1
