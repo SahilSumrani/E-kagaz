@@ -4,8 +4,8 @@
   "description": "Understand important documents and find a next step.",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#030405",
-  "theme_color": "#030405",
+  "background_color": "#F0F0E2",
+  "theme_color": "#243D34",
   "icons": [
     {
       "src": "/static/ekagaz-192.png",

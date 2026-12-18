@@ -17,7 +17,16 @@ def load_verified_steps(path: Path = DATA_PATH) -> list[dict]:
             valid.append(item)
     return valid
 def find_verified_route(category: str, context: str = "") -> dict | None:
-    matches = [item for item in load_verified_steps() if item["category"] == category]
-    state = context.casefold()
-    specific = [item for item in matches if item.get("state") and item["state"].casefold() in state]
-    return specific[0] if specific else next((item for item in matches if not item.get("state")), None)
+    entries = load_verified_steps()
+    matches = [item for item in entries if item["category"] == category]
+    if not matches:
+        matches = [item for item in entries if item["category"] == "other"]
+    haystack = context.casefold()
+    for item in matches:
+        keywords = item.get("keywords") or []
+        if keywords and any(str(kw).casefold() in haystack for kw in keywords):
+            return item
+    specific = [item for item in matches if item.get("state") and item["state"].casefold() in haystack]
+    if specific:
+        return specific[0]
+    return next((item for item in matches if not item.get("state") and not item.get("keywords")), matches[0] if matches else None)

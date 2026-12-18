@@ -406,7 +406,7 @@ async def analyze(request: Request, file: UploadFile = File(...), language: str 
         async with AI_GATE:
             result = await run_in_threadpool(analyze_document, data, mime, language)
     except BudgetLimitError as exc:
-        raise HTTPException(429, "The configured monthly AI usage limit has been reached.") from exc
+        raise HTTPException(429, "The configured monthly AI usage limit has been reached.", headers={"X-Error-Code": "budget_limit_reached"}) from exc
     except Exception as exc:
         logger.warning("Document provider request failed type=%s", mime)
         raise HTTPException(502, "Document analysis is temporarily unavailable. Please try again.") from exc
@@ -415,12 +415,148 @@ async def analyze(request: Request, file: UploadFile = File(...), language: str 
     if not result.readable:
         raise HTTPException(422, "Photo is not clear. Please retake it.", headers={"X-Error-Code": "unreadable_document"})
     from app.services.verified_steps import find_verified_route
-    route = find_verified_route(result.doc_category, result.sender_address or "")
+    route = find_verified_route(result.doc_category, f"{result.document_type} {result.sender} {result.sender_address or ''}")
     result.official_route = route
     case_id = secrets.token_urlsafe(24)
     safe_result = public_analysis(result)
     store.save_case(case_id, session_id, safe_result, SESSION_TTL_SECONDS)
     return {"case_id": case_id, "analysis": safe_result, "expires_in": SESSION_TTL_SECONDS, "notice": "Informational assistance only. Confirm important details with the issuing office or a qualified professional."}
+
+
+class SampleRequest(BaseModel):
+    sample_id: str = Field(default="electricity_bill", max_length=40)
+    language: str = "Hindi"
+
+    @field_validator("language", mode="before")
+    @classmethod
+    def check_language(cls, value: Any) -> str:
+        return normalize_language(value)
+
+
+def _build_sample_analysis(sample_id: str, language: str) -> Analysis:
+    from datetime import date, timedelta
+
+    is_hindi = language != "English"
+    if sample_id == "land_record":
+        due = date.today() + timedelta(days=10)
+        due_text = due.strftime("%d %B %Y")
+        return Analysis(
+            doc_category="land_record",
+            document_type="ज़मीन नामांतरण (म्यूटेशन) सूचना" if is_hindi else "Land Mutation (Namantaran) Notice",
+            sender="तहसीलदार कार्यालय (राजस्व विभाग)" if is_hindi else "Tehsildar Office (Revenue Department)",
+            simple_summary=(
+                "यह ज़मीन के नामांतरण की सूचना है। आपत्ति दर्ज करने की अंतिम तारीख़ से पहले कागज़ात जाँचें।"
+                if is_hindi
+                else "This is a land mutation notice. Check your deed records before the objection deadline."
+            ),
+            explanation=(
+                f"यह नमूना दस्तावेज़ बताता है कि ज़मीन के रिकॉर्ड में नाम बदलने (नामांतरण) की प्रक्रिया चल रही है। किसी आपत्ति या दस्तावेज़ जमा करने की तारीख़ {due_text} है।"
+                if is_hindi
+                else f"This sample notice informs you about a pending land mutation entry. Any objection or supporting record must be submitted by {due_text}."
+            ),
+            urgency="ACT_SOON",
+            deadline=due_text,
+            due_date_iso=due.isoformat(),
+            deadline_evidence=f"Objections / documents must be submitted by {due_text} at the Tehsil office.",
+            deadline_evidence_verified=True,
+            reference_number="SAMPLE-REV-2026-418",
+            key_details=[
+                "प्रकार: राजस्व / नामांतरण सूचना" if is_hindi else "Category: Revenue / Land Mutation",
+                f"अंतिम तारीख़: {due_text}" if is_hindi else f"Deadline: {due_text}",
+                "दस्तावेज़ संख्या: SAMPLE-REV-2026-418" if is_hindi else "Reference: SAMPLE-REV-2026-418",
+            ],
+            next_steps=[
+                "अपना खसरा/खतौनी नंबर पोर्टल पर जाँचें" if is_hindi else "Verify Khata/Khasra on Bhulekh portal",
+                "रजिस्ट्री की कॉपी और पहचान पत्र साथ रखें" if is_hindi else "Keep sale deed and ID ready",
+                "तारीख़ से पहले तहसील कार्यालय में पुष्टि करें" if is_hindi else "Confirm at Tehsil office before deadline",
+            ],
+            checklist=[
+                "आधिकारिक भूलेख पोर्टल पर खसरा/खतौनी विवरण मिलाएँ।" if is_hindi else "Check Khata/Khasra details on your state Bhulekh portal.",
+                "बिक्री विलेख (Sale Deed) की प्रति और पहचान पत्र तैयार रखें।" if is_hindi else "Keep the registered sale deed copy and photo ID ready.",
+            ],
+            checklist_evidence=[
+                "Verify Khata / Khasra entry before the objection window closes.",
+                "Bring registered sale deed copy and photo ID.",
+            ],
+            evidence=[
+                f"Objections / documents must be submitted by {due_text} at the Tehsil office.",
+                "Reference No: SAMPLE-REV-2026-418 (Tehsildar Revenue Office).",
+            ],
+            evidence_status="verified",
+            evidence_verified=[True, True],
+            checklist_evidence_verified=[True, True],
+        )
+
+    due = date.today() + timedelta(days=2)
+    due_text = due.strftime("%d %B %Y")
+    return Analysis(
+        doc_category="electricity_bill",
+        document_type="बिजली बिल भुगतान सूचना (नमूना)" if is_hindi else "Electricity Bill Due Notice (Sample)",
+        sender="राज्य विद्युत वितरण कंपनी (नमूना)" if is_hindi else "State Electricity Distribution Co. (Sample)",
+        simple_summary=(
+            f"₹1,840 का बिजली बिल बकाया है। कनेक्शन कटने से बचने के लिए {due_text} तक जमा करें।"
+            if is_hindi
+            else f"An electricity bill of ₹1,840 is due. Pay by {due_text} to avoid late fees or disconnection."
+        ),
+        explanation=(
+            f"यह नमूना बिजली बिल दिखाता है कि ₹1,840 की राशि {due_text} तक जमा करनी है। समय पर भुगतान न करने पर विलंब शुल्क लग सकता है।"
+            if is_hindi
+            else f"This sample electricity bill shows ₹1,840 payable by {due_text}. Late payment may add a surcharge."
+        ),
+        urgency="URGENT",
+        amount="₹1,840",
+        deadline=due_text,
+        due_date_iso=due.isoformat(),
+        deadline_evidence=f"Total Amount Due Rs. 1,840 payable on or before {due_text}.",
+        deadline_evidence_verified=True,
+        reference_number="SAMPLE-EB-90421",
+        penalty="Late surcharge / disconnection notice after due date",
+        key_details=[
+            "बकाया राशि: ₹1,840" if is_hindi else "Amount Due: ₹1,840",
+            f"अंतिम तारीख़: {due_text}" if is_hindi else f"Due Date: {due_text}",
+            "खाता / बिल संख्या: SAMPLE-EB-90421" if is_hindi else "Account / Bill No: SAMPLE-EB-90421",
+        ],
+        next_steps=[
+            "अपने मीटर और पुराने बिल से राशि मिलाएँ" if is_hindi else "Check meter reading against bill amount",
+            f"{due_text} से पहले आधिकारिक पोर्टल से भुगतान करें" if is_hindi else f"Pay via official DISCOM before {due_text}",
+            "भुगतान की रसीद सुरक्षित रखें" if is_hindi else "Save the payment receipt",
+        ],
+        checklist=[
+            "उपभोक्ता संख्या और मीटर रीडिंग का मिलान करें।" if is_hindi else "Match consumer number and current meter reading.",
+            f"{due_text} से पहले आधिकारिक बिजली पोर्टल या केंद्र पर भुगतान करें।" if is_hindi else f"Pay before {due_text} at the official DISCOM portal or counter.",
+        ],
+        checklist_evidence=[
+            "Consumer Account: SAMPLE-EB-90421 | Meter Reading Verified.",
+            f"Total Amount Due Rs. 1,840 payable on or before {due_text}.",
+        ],
+        evidence=[
+            f"Total Amount Due Rs. 1,840 payable on or before {due_text}.",
+            "Consumer Account: SAMPLE-EB-90421 | Late surcharge applies after due date.",
+        ],
+        evidence_status="verified",
+        evidence_verified=[True, True],
+        checklist_evidence_verified=[True, True],
+    )
+
+
+@app.post("/api/sample")
+def sample_case(body: SampleRequest, request: Request):
+    session_id, session = get_session(request)
+    require_csrf(request, session)
+    rate_limit(f"{session_id}:sample", limit=15)
+    result = plan_analysis(_build_sample_analysis(body.sample_id, body.language))
+    from app.services.verified_steps import find_verified_route
+    result.official_route = find_verified_route(result.doc_category, f"{result.document_type} {result.sender}")
+    case_id = secrets.token_urlsafe(24)
+    safe_result = public_analysis(result)
+    store.save_case(case_id, session_id, safe_result, SESSION_TTL_SECONDS)
+    return {
+        "case_id": case_id,
+        "analysis": safe_result,
+        "expires_in": SESSION_TTL_SECONDS,
+        "is_sample": True,
+        "notice": "Sample demonstration document. Confirm real documents with the issuing office.",
+    }
 
 
 class CaseRequest(BaseModel):
@@ -465,7 +601,7 @@ async def draft(body: CaseRequest, request: Request):
         async with AI_GATE:
             content = await run_in_threadpool(draft_reply, get_case(body.case_id, session_id), body.language)
     except BudgetLimitError as exc:
-        raise HTTPException(429, "The configured monthly AI usage limit has been reached.") from exc
+        raise HTTPException(429, "The configured monthly AI usage limit has been reached.", headers={"X-Error-Code": "budget_limit_reached"}) from exc
     except HTTPException:
         raise
     except Exception as exc:
@@ -484,7 +620,7 @@ async def translate(body: CaseRequest, request: Request):
         async with AI_GATE:
             result = await run_in_threadpool(translate_analysis, case, body.language)
     except BudgetLimitError as exc:
-        raise HTTPException(429, "The configured monthly AI usage limit has been reached.") from exc
+        raise HTTPException(429, "The configured monthly AI usage limit has been reached.", headers={"X-Error-Code": "budget_limit_reached"}) from exc
     except Exception as exc:
         logger.warning("Translation provider request failed")
         raise HTTPException(502, "Translation is temporarily unavailable. Please try again.") from exc
@@ -502,14 +638,14 @@ async def chat(body: ChatRequest, request: Request):
     if not validate_document_question(body.question, case):
         raise HTTPException(422, "Please ask about this document.", headers={"X-Error-Code": "off_topic"})
     if not store.increment_chat(body.case_id, session_id, CHAT_MAX_PER_CASE, SESSION_TTL_SECONDS):
-        raise HTTPException(429, "This document has reached its question limit or has expired. Upload it again to start a new session.")
+        raise HTTPException(429, "This document has reached its question limit or has expired. Upload it again to start a new session.", headers={"X-Error-Code": "chat_limit_reached"})
     try:
         async with AI_GATE:
             answer = await run_in_threadpool(answer_question, case, body.question, body.language)
         if answer.strip() == "OFF_TOPIC":
             raise HTTPException(422, "Please ask about this document.", headers={"X-Error-Code": "off_topic"})
     except BudgetLimitError as exc:
-        raise HTTPException(429, "The configured monthly AI usage limit has been reached.") from exc
+        raise HTTPException(429, "The configured monthly AI usage limit has been reached.", headers={"X-Error-Code": "budget_limit_reached"}) from exc
     except HTTPException:
         raise
     except Exception as exc:

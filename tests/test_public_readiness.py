@@ -317,3 +317,66 @@ def test_production_can_use_single_instance_memory_without_redis(monkeypatch):
     monkeypatch.delenv("OPENROUTER_MODEL", raising=False)
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     main.validate_production_config()
+
+
+def test_parse_analysis_json_coerces_provider_nulls_and_lists():
+    from app.ai import _parse_analysis_json
+
+    raw = '```json\n{"readable": false, "doc_category": "unknown_type", "document_type": null, "sender": null, "deadline_evidence": [], "amount": 1250, "urgency": "act soon", "explanation": null, "next_steps": "Pay now"}\n```'
+    parsed = _parse_analysis_json(raw)
+    assert parsed.readable is False
+    assert parsed.doc_category == "other"
+    assert parsed.document_type == "Document"
+    assert parsed.sender == "Not clear from this document"
+    assert parsed.deadline_evidence is None
+    assert parsed.amount == "1250"
+    assert parsed.urgency == "ACT_SOON"
+    assert parsed.next_steps == ["Pay now"]
+
+
+def test_verified_steps_routes_cover_categories_and_keywords():
+    from app.services.verified_steps import find_verified_route, load_verified_steps
+
+    entries = load_verified_steps()
+    assert len(entries) >= 5
+    assert find_verified_route("electricity_bill")["helpline"]["source_url"] == "https://consumerhelpline.gov.in/"
+    assert find_verified_route("land_record")["helpline"]["source_url"] == "https://dilrmp.gov.in/"
+    assert find_verified_route("govt_notice", "Traffic e-challan MH-12")["helpline"]["source_url"] == "https://echallan.parivahan.gov.in/"
+    assert find_verified_route("govt_notice", "Municipal property tax notice")["helpline"]["source_url"] == "https://www.india.gov.in/"
+    assert find_verified_route("govt_notice", "General department notice")["helpline"]["source_url"] == "https://pgportal.gov.in/"
+
+
+def test_sample_case_endpoint_creates_session_bound_case():
+    with TestClient(main.app) as client:
+        _, headers = session(client)
+        res = client.post("/api/sample", json={"sample_id": "electricity_bill", "language": "Hindi"}, headers=headers)
+        assert res.status_code == 200
+        payload = res.json()
+        assert payload["is_sample"] is True
+        assert payload["analysis"]["official_route"]["helpline"]["source_url"] == "https://consumerhelpline.gov.in/"
+        assert payload["case_id"]
+
+
+def test_budget_and_chat_limit_return_distinct_error_codes(monkeypatch):
+    def raise_budget(*_args, **_kwargs):
+        raise BudgetLimitError("cap")
+
+    monkeypatch.setattr(main, "analyze_document", raise_budget)
+    with TestClient(main.app) as client:
+        _, headers = session(client)
+        res = client.post("/api/analyze", files={"file": ("letter.png", tiny_png(), "image/png")}, data={"language": "Hindi", "consent": "true"}, headers=headers)
+        assert res.status_code == 429
+        assert res.json()["error"]["code"] == "budget_limit_reached"
+
+    monkeypatch.setattr(main, "analyze_document", lambda *_: Analysis(document_type="Notice", explanation="Sample notice.", urgency="ACT_SOON"))
+    monkeypatch.setattr(main, "answer_question", lambda *_: "Sample answer.")
+    with TestClient(main.app) as client:
+        _, headers = session(client)
+        sample = client.post("/api/sample", json={"sample_id": "land_record", "language": "English"}, headers=headers)
+        case_id = sample.json()["case_id"]
+        for _ in range(main.CHAT_MAX_PER_CASE):
+            ok = client.post("/api/chat", json={"case_id": case_id, "language": "English", "question": "What is the deadline?"}, headers=headers)
+            assert ok.status_code == 200
+        over = client.post("/api/chat", json={"case_id": case_id, "language": "English", "question": "One more?"}, headers=headers)
+        assert over.status_code == 429
+        assert over.json()["error"]["code"] == "chat_limit_reached"

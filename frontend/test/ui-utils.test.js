@@ -8,6 +8,8 @@ test('API errors map stable codes to distinct UI messages', () => {
   assert.equal(errorCopyKey('case_expired'), 'expired');
   assert.equal(errorCopyKey('provider_unavailable'), 'analysisUnavailable');
   assert.equal(errorCopyKey('rate_limited'), 'rateLimited');
+  assert.equal(errorCopyKey('budget_limit_reached'), 'budgetLimit');
+  assert.equal(errorCopyKey('chat_limit_reached'), 'chatLimit');
   assert.equal(errorCopyKey('unknown'), null);
 });
 

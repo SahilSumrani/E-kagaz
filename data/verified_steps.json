@@ -1,11 +1,123 @@
 [
   {
     "category": "electricity_bill",
-    "title": "",
-    "steps": [],
-    "helpline": {"name": "", "number": "", "source_url": ""},
-    "documents_needed": [],
-    "last_verified": "",
-    "verified": false
+    "title": "National Consumer Helpline (Utility & Electricity Billing)",
+    "steps": [
+      "Keep your consumer number, bill copy, and meter reading photo ready before raising a dispute.",
+      "File a grievance first with your local electricity distribution office (DISCOM), then escalate on the National Consumer Helpline if unresolved."
+    ],
+    "helpline": {
+      "name": "National Consumer Helpline (Department of Consumer Affairs)",
+      "number": "",
+      "source_url": "https://consumerhelpline.gov.in/"
+    },
+    "documents_needed": [
+      "Electricity bill copy",
+      "Consumer / CA number",
+      "Payment receipt or meter photo (if disputing)"
+    ],
+    "last_verified": "2026-12-18",
+    "verified": true
+  },
+  {
+    "category": "land_record",
+    "title": "Digital India Land Records Modernization Programme (DILRMP)",
+    "steps": [
+      "Verify your Khata / Khasra / mutation details on your state's official Bhulekh portal listed under DoLR.",
+      "Visit your Tehsil / Revenue office with original sale deed or mutation receipt before any objection deadline."
+    ],
+    "helpline": {
+      "name": "Department of Land Resources — DILRMP Portal",
+      "number": "",
+      "source_url": "https://dilrmp.gov.in/"
+    },
+    "documents_needed": [
+      "Khata / Khasra / Survey number",
+      "Registered deed or mutation application copy",
+      "Applicant photo ID"
+    ],
+    "last_verified": "2026-12-18",
+    "verified": true
+  },
+  {
+    "category": "govt_notice",
+    "keywords": ["challan", "traffic", "parivahan", "vehicle", "motor", "dl", "rc", "e-challan", "चालान", "ट्रैफिक", "वाहन"],
+    "title": "NextGen e-Challan (Ministry of Road Transport & Highways)",
+    "steps": [
+      "Verify the challan number, vehicle registration number, and violation date directly on the official e-Challan portal.",
+      "Check whether the notice allows online payment or requires Lok Adalat / court appearance."
+    ],
+    "helpline": {
+      "name": "Parivahan e-Challan Official Portal",
+      "number": "",
+      "source_url": "https://echallan.parivahan.gov.in/"
+    },
+    "documents_needed": [
+      "Challan number",
+      "Vehicle registration number (RC)",
+      "Driving licence number"
+    ],
+    "last_verified": "2026-12-18",
+    "verified": true
+  },
+  {
+    "category": "govt_notice",
+    "keywords": ["municipal", "property tax", "water", "sewerage", "nagar", "corporation", "panchayat", "नगर", "संपत्ति कर", "पानी"],
+    "title": "National Government Services Directory (Municipal, Property Tax & Water)",
+    "steps": [
+      "Locate your city's or state's official municipal corporation or water board link from the National Portal of India.",
+      "Match your property ID / water connection number against the notice before paying."
+    ],
+    "helpline": {
+      "name": "National Portal of India (Official Services)",
+      "number": "",
+      "source_url": "https://www.india.gov.in/"
+    },
+    "documents_needed": [
+      "Property ID or water connection number",
+      "Previous tax / bill receipt",
+      "Notice reference number"
+    ],
+    "last_verified": "2026-12-18",
+    "verified": true
+  },
+  {
+    "category": "govt_notice",
+    "title": "CPGRAMS — Centralised Public Grievance Redress Portal",
+    "steps": [
+      "Confirm the issuing department, file/reference number, and response deadline printed on the notice.",
+      "Submit a written reply to the issuing office first; use CPGRAMS if you need formal grievance redressal."
+    ],
+    "helpline": {
+      "name": "CPGRAMS Official Portal (DARPG)",
+      "number": "",
+      "source_url": "https://pgportal.gov.in/"
+    },
+    "documents_needed": [
+      "Notice copy with reference number",
+      "Supporting receipts or prior reply copy",
+      "Photo ID for office submission"
+    ],
+    "last_verified": "2026-12-18",
+    "verified": true
+  },
+  {
+    "category": "other",
+    "title": "National Portal of India — Official Government Directory",
+    "steps": [
+      "Use the National Portal directory to find the verified website of the department or authority named on your document.",
+      "Never pay or share personal IDs through links sent in unverified SMS or WhatsApp forwards."
+    ],
+    "helpline": {
+      "name": "National Portal of India",
+      "number": "",
+      "source_url": "https://www.india.gov.in/"
+    },
+    "documents_needed": [
+      "Original document or reference number",
+      "Any prior payment receipt or correspondence"
+    ],
+    "last_verified": "2026-12-18",
+    "verified": true
   }
 ]
